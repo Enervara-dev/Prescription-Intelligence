@@ -1,19 +1,20 @@
 """
-services/gemini_extraction.py
+services/openrouter_extraction.py
 ---------------------------------
-LLM-based prescription extraction using Google's Gemini API. Replaces the
+LLM-based prescription extraction using OpenRouter (an OpenAI-compatible
+gateway in front of many underlying model providers) -- replaces the
 Vision-OCR + Postgres-catalog-matching pipeline in the live request path
-(see app/api/v1/endpoints/prescriptions.py) -- Gemini reads the prescription
-image(s) directly and returns already-structured medicine data. There is no
-catalog cross-reference, fuzzy matching, or confidence-gating against a
-known-medicines table involved at all: Gemini's own extraction is the final
-answer, per explicit instruction.
+(see app/api/v1/endpoints/prescriptions.py). The configured model reads the
+prescription image(s) directly and returns already-structured medicine
+data. There is no catalog cross-reference, fuzzy matching, or
+confidence-gating against a known-medicines table involved at all: the
+model's own extraction is the final answer, per explicit instruction.
 
 The catalog-matching code this replaces (app/services/medicine_resolver.py,
 app/services/extraction/__init__.py, app/services/ocr_service.py,
 app/services/enervara_extraction_adapter.py) is left in place, fully tested,
 and importable -- just no longer called from the request path. See those
-modules if this needs to be reverted or run alongside Gemini later.
+modules if this needs to be reverted or run alongside OpenRouter later.
 
 Output is mapped directly into this service's EXISTING response schemas
 (app/schemas/extract.py, app/schemas/prescription.py), so neither Enervara's
@@ -21,23 +22,26 @@ Output is mapped directly into this service's EXISTING response schemas
 only how the data inside them gets produced.
 """
 
+import base64
 import io
+import json
 import logging
 import re
 import time
 from typing import List, Optional
 
-from google import genai
-from google.genai import types
+from openai import OpenAI
 from PIL import Image
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from app.core.config import settings
 from app.schemas.extract import MedicationOut, PrescriptionExtractionOut, PrescriptionMetadataOut
 
 logger = logging.getLogger(__name__)
 
-# Bounded retry for the Gemini call itself -- covers a transient network
+_OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
+
+# Bounded retry for the OpenRouter call itself -- covers a transient network
 # blip or a momentary provider hiccup, not a permanent misconfiguration.
 # Worst-case latency budget is deliberately kept well under Enervara's own
 # hard deadline for the whole /extract call (RX_PROCESSING_TIMEOUT_MS,
@@ -48,35 +52,27 @@ logger = logging.getLogger(__name__)
 # reduce latency for a call that's merely slow rather than failing outright
 # -- it can only make total latency worse -- so this stays at a single
 # attempt, not more: retrying a call that needs more time to begin with
-# just repeats the same wait.
-#
-# _GEMINI_REQUEST_TIMEOUT_MS was verified empirically against the live
-# deployment, not guessed: an initial 30_000 (with 2 attempts) caused
-# Gemini's OWN servers to return "504 DEADLINE_EXCEEDED" consistently --
-# structured JSON output against this prompt/schema's complexity genuinely
-# needs more than 30s some of the time, and the client-side timeout appears
-# to also bound the server's own generation deadline, not just the local
-# HTTP read. Raised to a single, more generous attempt instead of two
-# short ones, confirmed against a real request before settling here.
-_MAX_GEMINI_ATTEMPTS = 1
-_GEMINI_RETRY_BACKOFF_SECONDS = ()  # no retry -- see above
-_GEMINI_REQUEST_TIMEOUT_MS = 75_000
+# just repeats the same wait. (This mirrors the Gemini-direct behavior this
+# module replaced, verified against a real request before settling there.)
+_MAX_OPENROUTER_ATTEMPTS = 1
+_OPENROUTER_RETRY_BACKOFF_SECONDS = ()  # no retry -- see above
+_OPENROUTER_REQUEST_TIMEOUT_SECONDS = 75.0
 # Caps worst-case generation time/cost and gives a second, independent
 # bound alongside the request timeout above. Generous enough for a page
 # with many medicines plus the full_text transcription; not unlimited.
-_GEMINI_MAX_OUTPUT_TOKENS = 8192
-# Long-edge cap before sending to Gemini. A modern phone photo is often
+_OPENROUTER_MAX_OUTPUT_TOKENS = 8192
+# Long-edge cap before sending to the model. A modern phone photo is often
 # 3000-4000px+ on the long edge (several MB) -- full resolution buys
 # nothing for OCR-quality text legibility beyond this, but directly adds to
-# upload time and Gemini's own processing time. 2048px keeps text easily
-# legible (well above what a genuinely low-quality/blurry source needs)
-# while cutting typical upload size substantially.
-_GEMINI_MAX_IMAGE_DIMENSION = 2048
+# upload time and the provider's own processing time. 2048px keeps text
+# easily legible (well above what a genuinely low-quality/blurry source
+# needs) while cutting typical upload size substantially.
+_OPENROUTER_MAX_IMAGE_DIMENSION = 2048
 
 
-class GeminiProviderError(Exception):
+class OpenRouterProviderError(Exception):
     """
-    Raised when Gemini could not be reached/used after retries were
+    Raised when OpenRouter could not be reached/used after retries were
     exhausted, or returned a response that couldn't be parsed as valid
     structured output. Distinct from:
       - a successful call that simply found no medicines on the page (not
@@ -92,14 +88,14 @@ class GeminiProviderError(Exception):
 
 
 # ---------------------------------------------------------------------------
-# Gemini-facing structured output schema. Deliberately a separate set of
+# Model-facing structured output schema. Deliberately a separate set of
 # models from schemas/extract.py's wire contract (MedicationOut etc.) -- the
 # prompt/response shape should be free to evolve independently of the wire
 # contract's stability guarantees; _to_extraction_out()/_to_process_medicines()
 # below do the mapping between the two.
 # ---------------------------------------------------------------------------
 
-class _GeminiMedication(BaseModel):
+class _OpenRouterMedication(BaseModel):
     name: str = Field(description="The medicine's name exactly as printed or written on the label.")
     generic_name: Optional[str] = Field(
         default=None,
@@ -149,7 +145,7 @@ class _GeminiMedication(BaseModel):
     confidence: float = Field(description="Your own confidence, 0.0-1.0, that you read THIS MEDICINE'S NAME correctly from the image -- not how common or plausible the name is.")
 
 
-class _GeminiMetadata(BaseModel):
+class _OpenRouterMetadata(BaseModel):
     prescriber_name: Optional[str] = Field(
         default=None,
         description="The prescribing doctor's name only, WITHOUT a leading 'Dr.'/'Dr'/'Doctor' title or trailing qualifications like 'M.D.' -- e.g. 'A. Sharma', not 'Dr. A. Sharma, M.D.'.",
@@ -161,10 +157,10 @@ class _GeminiMetadata(BaseModel):
     notes: Optional[str] = None
 
 
-class GeminiExtraction(BaseModel):
+class OpenRouterExtraction(BaseModel):
     prescribed_date: Optional[str] = Field(default=None, description="ISO 8601 date (YYYY-MM-DD) if a prescription date is visible, else null.")
-    metadata: _GeminiMetadata = Field(default_factory=_GeminiMetadata)
-    medications: List[_GeminiMedication] = Field(default_factory=list)
+    metadata: _OpenRouterMetadata = Field(default_factory=_OpenRouterMetadata)
+    medications: List[_OpenRouterMedication] = Field(default_factory=list)
     full_text: str = Field(description="A plain-text transcription of everything legible on the page(s) -- for audit/debug purposes, not further parsed.")
 
 
@@ -176,6 +172,7 @@ General rules:
 - List every distinct medicine on the page as a separate entry, even across multiple pages or a multi-page document, even if handwriting or print quality makes you uncertain -- report your actual confidence honestly instead of omitting an uncertain entry or inflating its confidence.
 - confidence must reflect how sure YOU are that you read the name correctly, not how common or plausible the medicine name is as a real drug.
 - Also provide a plain-text transcription of everything legible on the page(s) in `full_text`.
+- Respond with ONLY a single JSON object matching the schema you were given -- no surrounding prose, no markdown code fences.
 
 Indian prescription conventions -- these are required, not optional, and are the most common source of misreading. Apply them carefully:
 
@@ -228,22 +225,31 @@ Indian prescription conventions -- these are required, not optional, and are the
    inventing a brand name to attach it to.
 """
 
+_RESPONSE_SCHEMA = {
+    "type": "json_schema",
+    "json_schema": {
+        "name": "prescription_extraction",
+        "strict": False,
+        "schema": OpenRouterExtraction.model_json_schema(),
+    },
+}
+
 
 def _require_api_key() -> str:
-    key = settings.GEMINI_API_KEY
+    key = settings.OPENROUTER_API_KEY
     if not key:
         raise EnvironmentError(
-            "Gemini_API_KEY is not set. Add it to the project root .env as: Gemini_API_KEY=your_key_here"
+            "OPENROUTER_API_KEY is not set. Add it to the project root .env as: OPENROUTER_API_KEY=your_key_here"
         )
     return key
 
 
-def _downscale(img: Image.Image, max_dimension: int = _GEMINI_MAX_IMAGE_DIMENSION) -> Image.Image:
+def _downscale(img: Image.Image, max_dimension: int = _OPENROUTER_MAX_IMAGE_DIMENSION) -> Image.Image:
     """Shrinks (never enlarges) an image so its longer edge is at most
     `max_dimension`, preserving aspect ratio. A real, measured latency
     contributor: an unscaled multi-megapixel phone photo adds upload time
-    and Gemini-side processing time with no legibility benefit beyond this
-    resolution."""
+    and provider-side processing time with no legibility benefit beyond
+    this resolution."""
     width, height = img.size
     longest = max(width, height)
     if longest <= max_dimension:
@@ -252,75 +258,83 @@ def _downscale(img: Image.Image, max_dimension: int = _GEMINI_MAX_IMAGE_DIMENSIO
     return img.resize((round(width * scale), round(height * scale)), Image.Resampling.LANCZOS)
 
 
-def _pil_images_to_parts(images: List[Image.Image]) -> List[types.Part]:
-    parts = []
+def _pil_images_to_data_urls(images: List[Image.Image]) -> List[str]:
+    urls = []
     for img in images:
         rgb = img.convert("RGB") if img.mode != "RGB" else img
         rgb = _downscale(rgb)
         buf = io.BytesIO()
         rgb.save(buf, format="JPEG", quality=90)
-        parts.append(types.Part.from_bytes(data=buf.getvalue(), mime_type="image/jpeg"))
-    return parts
+        b64 = base64.b64encode(buf.getvalue()).decode("utf-8")
+        urls.append(f"data:image/jpeg;base64,{b64}")
+    return urls
 
 
-def _call_gemini_with_retry(images: List[Image.Image]) -> GeminiExtraction:
+def _build_messages(images: List[Image.Image]) -> list:
+    content = [{"type": "text", "text": _PROMPT}]
+    for url in _pil_images_to_data_urls(images):
+        content.append({"type": "image_url", "image_url": {"url": url}})
+    return [{"role": "user", "content": content}]
+
+
+def _call_openrouter_with_retry(images: List[Image.Image]) -> OpenRouterExtraction:
     """
-    Calls Gemini with a single, generously-timed attempt (see
-    _MAX_GEMINI_ATTEMPTS above for why this isn't a multi-attempt retry
-    loop) and a bounded per-request timeout. Raises GeminiProviderError on
-    any failure -- network blip, provider error, timeout, or a response
+    Calls OpenRouter with a single, generously-timed attempt (see
+    _MAX_OPENROUTER_ATTEMPTS above for why this isn't a multi-attempt retry
+    loop) and a bounded per-request timeout. Raises OpenRouterProviderError
+    on any failure -- network blip, provider error, timeout, or a response
     that failed to parse as the requested structured schema -- never
     surfaced to an external caller (see prescriptions.py), which only gets
     a generic "temporarily unavailable" message. Kept as a loop (of length
     1) rather than a single try/except so re-introducing bounded retries
-    later, if ever warranted, is a one-line change to _MAX_GEMINI_ATTEMPTS
-    and _GEMINI_RETRY_BACKOFF_SECONDS rather than a restructure.
+    later, if ever warranted, is a one-line change to _MAX_OPENROUTER_ATTEMPTS
+    and _OPENROUTER_RETRY_BACKOFF_SECONDS rather than a restructure.
     """
     api_key = _require_api_key()  # permanent config error -- raises immediately, never retried
-    parts = _pil_images_to_parts(images)
-    parts.append(_PROMPT)
-
-    config = types.GenerateContentConfig(
-        response_mime_type="application/json",
-        response_schema=GeminiExtraction,
-        max_output_tokens=_GEMINI_MAX_OUTPUT_TOKENS,
-        http_options=types.HttpOptions(timeout=_GEMINI_REQUEST_TIMEOUT_MS),
-    )
+    messages = _build_messages(images)
 
     last_exc: Optional[Exception] = None
-    for attempt in range(_MAX_GEMINI_ATTEMPTS):
+    for attempt in range(_MAX_OPENROUTER_ATTEMPTS):
         try:
-            client = genai.Client(api_key=api_key)
-            response = client.models.generate_content(
-                model=settings.GEMINI_MODEL,
-                contents=parts,
-                config=config,
+            client = OpenAI(
+                api_key=api_key,
+                base_url=_OPENROUTER_BASE_URL,
+                timeout=_OPENROUTER_REQUEST_TIMEOUT_SECONDS,
             )
-            parsed = response.parsed
-            if parsed is None or not isinstance(parsed, GeminiExtraction):
-                raise ValueError("Gemini response did not include valid structured output")
-            return parsed
+            response = client.chat.completions.create(
+                model=settings.OPENROUTER_MODEL,
+                messages=messages,
+                max_tokens=_OPENROUTER_MAX_OUTPUT_TOKENS,
+                response_format=_RESPONSE_SCHEMA,
+            )
+            content = response.choices[0].message.content
+            if not content:
+                raise ValueError("OpenRouter response did not include any content")
+            return OpenRouterExtraction.model_validate(json.loads(content))
+        except (json.JSONDecodeError, ValidationError) as exc:
+            last_exc = ValueError(f"OpenRouter response did not include valid structured output: {exc}")
         except Exception as exc:  # noqa: BLE001 -- deliberately broad: network/auth/parse errors all count
             last_exc = exc
-            if attempt < _MAX_GEMINI_ATTEMPTS - 1:
-                logger.warning(
-                    "[gemini] extraction call failed (attempt %d/%d), retrying: %s",
-                    attempt + 1, _MAX_GEMINI_ATTEMPTS, exc,
-                )
-                time.sleep(_GEMINI_RETRY_BACKOFF_SECONDS[attempt])
+        if attempt < _MAX_OPENROUTER_ATTEMPTS - 1:
+            logger.warning(
+                "[openrouter] extraction call failed (attempt %d/%d), retrying: %s",
+                attempt + 1, _MAX_OPENROUTER_ATTEMPTS, last_exc,
+            )
+            time.sleep(_OPENROUTER_RETRY_BACKOFF_SECONDS[attempt])
 
-    raise GeminiProviderError(
-        f"Gemini extraction unavailable after {_MAX_GEMINI_ATTEMPTS} attempts: {last_exc}"
+    raise OpenRouterProviderError(
+        f"OpenRouter extraction unavailable after {_MAX_OPENROUTER_ATTEMPTS} attempts: {last_exc}"
     ) from last_exc
 
 
-def extract_prescription(images: List[Image.Image]) -> GeminiExtraction:
+def extract_prescription(images: List[Image.Image]) -> OpenRouterExtraction:
     """
     images: PIL.Image pages already decoded from the uploaded file/PDF (see
-    app/utils.py). All pages are sent in one request so Gemini can reason
-    about a multi-page prescription holistically, rather than page-by-page.
+    app/utils.py). All pages are sent in one request so the model can
+    reason about a multi-page prescription holistically, rather than
+    page-by-page.
     """
-    return _call_gemini_with_retry(images)
+    return _call_openrouter_with_retry(images)
 
 
 # ---------------------------------------------------------------------------
@@ -330,19 +344,20 @@ def extract_prescription(images: List[Image.Image]) -> GeminiExtraction:
 _DURATION_DAYS_RE = re.compile(r"(\d+)\s*day", re.IGNORECASE)
 
 
-def _derive_duration_days(duration_text: Optional[str], gemini_value: Optional[int]) -> Optional[int]:
+def _derive_duration_days(duration_text: Optional[str], llm_value: Optional[int]) -> Optional[int]:
     """Prefers a deterministic regex derivation from duration_text (same
-    logic the previous adapter used) over trusting Gemini's own arithmetic,
-    when duration_text explicitly says "N day(s)" -- falls back to
-    Gemini's value for week/month-stated durations this regex doesn't cover."""
+    logic the previous adapter used) over trusting the model's own
+    arithmetic, when duration_text explicitly says "N day(s)" -- falls back
+    to the model's value for week/month-stated durations this regex doesn't
+    cover."""
     if duration_text:
         m = _DURATION_DAYS_RE.search(duration_text)
         if m:
             return int(m.group(1))
-    return gemini_value
+    return llm_value
 
 
-def to_extraction_out(result: GeminiExtraction) -> PrescriptionExtractionOut:
+def to_extraction_out(result: OpenRouterExtraction) -> PrescriptionExtractionOut:
     """Maps to Enervara's /extract contract -- unchanged field names/shape."""
     medications = [
         MedicationOut(
@@ -378,7 +393,7 @@ def to_extraction_out(result: GeminiExtraction) -> PrescriptionExtractionOut:
     )
 
 
-def to_process_medicines(result: GeminiExtraction) -> List[dict]:
+def to_process_medicines(result: OpenRouterExtraction) -> List[dict]:
     """
     Maps to this service's own /process response shape (schemas/prescription.py
     Medicine model) -- back-compat field names unchanged, but there is no
@@ -402,7 +417,7 @@ def to_process_medicines(result: GeminiExtraction) -> List[dict]:
             "route": med.route.lower() if med.route else None,
             "manufacturer": None,
             "match_type": "LLM_EXTRACTED",
-            "source": "gemini",
+            "source": "openrouter",
         }
         for med in result.medications
     ]
@@ -411,11 +426,12 @@ def to_process_medicines(result: GeminiExtraction) -> List[dict]:
 _DR_PREFIX_RE = re.compile(r"^\s*dr\.?\s+", re.IGNORECASE)
 
 
-def to_patient_info_text(result: GeminiExtraction) -> str:
+def to_patient_info_text(result: OpenRouterExtraction) -> str:
     meta = result.metadata
     # Prompted to return the name without a "Dr." prefix (see
-    # _GeminiMetadata.prescriber_name) -- stripped defensively here too, so a
-    # prefix Gemini includes anyway never doubles up with the one added below.
+    # _OpenRouterMetadata.prescriber_name) -- stripped defensively here too,
+    # so a prefix the model includes anyway never doubles up with the one
+    # added below.
     prescriber_name = _DR_PREFIX_RE.sub("", meta.prescriber_name).strip() if meta.prescriber_name else None
     lines = [
         v

@@ -5,11 +5,11 @@ Unit tests for the bounded Vision-call retry and the distinct
 OCRProviderError signal (app/services/ocr_service.py).
 
 This module is no longer called from the live request path (see
-app/api/v1/endpoints/prescriptions.py and app/services/gemini_extraction.py
--- extraction now goes through Gemini) but is left in place, fully tested,
-in case it needs to be reverted to or run alongside Gemini later. The
-endpoint-level 503-mapping coverage this file used to include has a Gemini
-equivalent in tests/test_gemini_extraction.py.
+app/api/v1/endpoints/prescriptions.py and app/services/openrouter_extraction.py
+-- extraction now goes through OpenRouter) but is left in place, fully
+tested, in case it needs to be reverted to or run alongside OpenRouter
+later. The endpoint-level 503-mapping coverage this file used to include
+has an OpenRouter equivalent in tests/test_openrouter_extraction.py.
 """
 
 import pytest

@@ -7,9 +7,9 @@ dosage/frequency/duration (app/services/extraction.parse_medicines() and
 its dependencies -- app/services/ocr_geometry.py, medicine_resolver.py).
 
 This pipeline is no longer called from the live request path (see
-app/api/v1/endpoints/prescriptions.py and app/services/gemini_extraction.py
--- extraction now goes through Gemini) but is left in place, fully tested,
-in case it needs to be reverted to or run alongside Gemini later.
+app/api/v1/endpoints/prescriptions.py and app/services/openrouter_extraction.py
+-- extraction now goes through OpenRouter) but is left in place, fully
+tested, in case it needs to be reverted to or run alongside OpenRouter later.
 
 Unlike most tests in this suite, this one builds its OCR input at the WORD
 level (OCRWord, with real bounding boxes and per-word confidence) and runs

@@ -8,9 +8,9 @@ POST /extract  — service-to-service adapter for Enervara's
                   contract (a document_url, not file bytes) and returns
                   Enervara's PrescriptionExtraction shape.
 
-Both now use Gemini (app/services/gemini_extraction.py) directly for image
--> structured-data extraction, with no Postgres-catalog cross-reference or
-fuzzy matching involved — per explicit instruction, the previous Vision-OCR
+Both now use OpenRouter (app/services/openrouter_extraction.py) directly for
+image -> structured-data extraction, with no Postgres-catalog cross-reference
+or fuzzy matching involved — per explicit instruction, the previous Vision-OCR
 + medicine_resolver pipeline is no longer called from either endpoint. That
 code (app/services/ocr_service.py, app/services/extraction/__init__.py,
 app/services/medicine_resolver.py, app/services/enervara_extraction_adapter.py)
@@ -29,9 +29,9 @@ from PIL import Image
 from app.core.config import settings
 from app.schemas.extract import ExtractRequest, PrescriptionExtractionOut
 from app.schemas.prescription import PrescriptionProcessResponse
-from app.services.gemini_extraction import (
-    GeminiProviderError,
-    extract_prescription as gemini_extract_prescription,
+from app.services.openrouter_extraction import (
+    OpenRouterProviderError,
+    extract_prescription as openrouter_extract_prescription,
     to_extraction_out,
     to_patient_info_text,
     to_process_medicines,
@@ -82,9 +82,10 @@ async def process_prescription(
     """
     Upload a prescription image (JPEG/PNG/WEBP/BMP/TIFF) or PDF.
 
-    Sends the image(s) directly to Gemini, which returns structured medicine
-    data (name, strength, dosage, frequency, duration, confidence) — no
-    Postgres-catalog cross-reference or fuzzy matching involved.
+    Sends the image(s) directly to the configured OpenRouter model, which
+    returns structured medicine data (name, strength, dosage, frequency,
+    duration, confidence) — no Postgres-catalog cross-reference or fuzzy
+    matching involved.
     """
     validate_file_type(file.content_type)
     image_bytes = await file.read()
@@ -96,7 +97,7 @@ async def process_prescription(
 
     start = time.perf_counter()
     try:
-        result = gemini_extract_prescription(pil_images)
+        result = openrouter_extract_prescription(pil_images)
         medicines = to_process_medicines(result)
         patient_info = to_patient_info_text(result)
 
@@ -120,9 +121,9 @@ async def process_prescription(
 
     except HTTPException:
         raise
-    except GeminiProviderError as exc:
+    except OpenRouterProviderError as exc:
         # Distinct from every other failure mode: the extraction provider
-        # itself (Gemini) could not be reached/used after retries, as
+        # itself (OpenRouter) could not be reached/used after retries, as
         # opposed to a successful call finding nothing (not an error —
         # returns 200 with an empty medicines list) or some other bug in
         # this service's own processing. 503 signals "try again shortly" —
@@ -150,8 +151,8 @@ async def extract_prescription(
     """
     Enervara's RX_PROCESSING_PROVIDER=http contract: POST {RX_PROCESSING_API_URL}/extract
     with a JSON body naming a short-lived document_url (not file bytes).
-    Sends the downloaded image(s) directly to Gemini — no Postgres-catalog
-    cross-reference or fuzzy matching involved. Any failure here is
+    Sends the downloaded image(s) directly to the configured OpenRouter
+    model — no Postgres-catalog cross-reference or fuzzy matching involved. Any failure here is
     surfaced as a non-2xx response; Enervara's own client treats any
     non-2xx uniformly as UPSTREAM_ERROR and never surfaces our response
     body to its end users, so no failure mode needs special-casing beyond
@@ -172,7 +173,7 @@ async def extract_prescription(
 
     start = time.perf_counter()
     try:
-        result = gemini_extract_prescription(pil_images)
+        result = openrouter_extract_prescription(pil_images)
         extraction = to_extraction_out(result)
 
         logger.info(
@@ -183,7 +184,7 @@ async def extract_prescription(
 
     except HTTPException:
         raise
-    except GeminiProviderError as exc:
+    except OpenRouterProviderError as exc:
         # See the matching handler in process_prescription() above — distinct
         # from a generic processing failure. Enervara's own client treats
         # any non-2xx uniformly (see httpProcessingService.ts), so this

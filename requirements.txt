@@ -26,17 +26,17 @@ requests==2.34.2
 
 # pydantic/httpx were previously pinned lower (2.7.1 / 0.27.0) purely to
 # satisfy fastapi==0.111.0's own TestClient requirement at the time. Bumped
-# here to satisfy google-genai's floor (pydantic>=2.12.5,<3.0.0;
-# httpx>=0.28.1,<1.0.0) — re-verified with fastapi==0.111.0 pinned above:
-# `pip check` clean, TestClient roundtrip still works, starlette still
-# resolves to 0.37.2 (the httpx2 problem is a starlette-version issue, not a
-# pydantic/httpx-version one — starlette's own pin comes from fastapi, which
-# is unchanged here).
+# here to satisfy the openai SDK's floor (pydantic>=1.9.0,<3; httpx>=0.23.0,<1)
+# — re-verified with fastapi==0.111.0 pinned above: `pip check` clean,
+# TestClient roundtrip still works, starlette still resolves to 0.37.2 (the
+# httpx2 problem is a starlette-version issue, not a pydantic/httpx-version
+# one — starlette's own pin comes from fastapi, which is unchanged here).
 pydantic==2.13.5
 httpx==0.28.1
 
-# Gemini API client (app/services/gemini_extraction.py) — LLM-based
-# prescription image extraction, replacing the Vision-OCR + Postgres-
-# catalog-matching pipeline in the live request path. See
-# app/core/config.py for the Gemini_API_KEY env var this needs.
-google-genai==2.24.0
+# OpenAI SDK, used against OpenRouter's OpenAI-compatible endpoint
+# (app/services/openrouter_extraction.py) — LLM-based prescription image
+# extraction, replacing the Vision-OCR + Postgres-catalog-matching pipeline
+# in the live request path. See app/core/config.py for the
+# OPENROUTER_API_KEY env var this needs.
+openai==2.15.0

@@ -4,21 +4,21 @@ tests/test_extract_endpoint.py
 HTTP-level tests for POST /api/v1/prescriptions/extract — the
 service-to-service adapter for Enervara's HttpPrescriptionProcessingService.
 
-The document download (`download_document`) and Gemini extraction call are
-monkeypatched for determinism — this exercises the real FastAPI app and the
-real response transform (app/services/gemini_extraction.to_extraction_out);
-only the two genuinely external calls (fetching a URL, calling Gemini) are
-stubbed.
+The document download (`download_document`) and OpenRouter extraction call
+are monkeypatched for determinism — this exercises the real FastAPI app and
+the real response transform (app/services/openrouter_extraction.to_extraction_out);
+only the two genuinely external calls (fetching a URL, calling OpenRouter)
+are stubbed.
 """
 
 import pytest
 from fastapi.testclient import TestClient
 
-from app.services.gemini_extraction import (
-    GeminiExtraction,
-    GeminiProviderError,
-    _GeminiMedication,
-    _GeminiMetadata,
+from app.services.openrouter_extraction import (
+    OpenRouterExtraction,
+    OpenRouterProviderError,
+    _OpenRouterMedication,
+    _OpenRouterMetadata,
 )
 
 
@@ -55,13 +55,14 @@ def _stub_download(monkeypatch, prescriptions_module, content: bytes = b"fake-im
 
 def _stub_decode(monkeypatch, prescriptions_module):
     # file_bytes_to_pil_images normally decodes real image bytes; for these
-    # tests the "image" is a fake placeholder, so stub decoding too (Gemini
-    # extraction itself is already stubbed and never looks at the image).
+    # tests the "image" is a fake placeholder, so stub decoding too (the
+    # OpenRouter extraction itself is already stubbed and never looks at the
+    # image).
     monkeypatch.setattr(prescriptions_module, "file_bytes_to_pil_images", lambda content, mime: [object()])
 
 
-def _stub_gemini(monkeypatch, prescriptions_module, result: GeminiExtraction):
-    monkeypatch.setattr(prescriptions_module, "gemini_extract_prescription", lambda images: result)
+def _stub_openrouter(monkeypatch, prescriptions_module, result: OpenRouterExtraction):
+    monkeypatch.setattr(prescriptions_module, "openrouter_extract_prescription", lambda images: result)
 
 
 def test_extract_success_maps_contract_correctly(client, monkeypatch):
@@ -69,10 +70,10 @@ def test_extract_success_maps_contract_correctly(client, monkeypatch):
 
     _stub_download(monkeypatch, prescriptions_module)
     _stub_decode(monkeypatch, prescriptions_module)
-    _stub_gemini(monkeypatch, prescriptions_module, GeminiExtraction(
-        metadata=_GeminiMetadata(prescriber_name="Ramesh Kumar", patient_name=None),
+    _stub_openrouter(monkeypatch, prescriptions_module, OpenRouterExtraction(
+        metadata=_OpenRouterMetadata(prescriber_name="Ramesh Kumar", patient_name=None),
         medications=[
-            _GeminiMedication(
+            _OpenRouterMedication(
                 name="Dolo 650", generic_name="Paracetamol", strength="650mg", form="TABLET",
                 frequency="1-0-1 (M-A-N)", duration_text="5 days", duration_days=5,
                 confidence=0.95,
@@ -94,8 +95,8 @@ def test_extract_success_maps_contract_correctly(client, monkeypatch):
     assert med["genericName"] == "Paracetamol"
     assert med["form"] == "TABLET"
     # Confidence must be on Enervara's 0-1 scale, not this API's usual 0-100
-    # -- Gemini's own confidence is already on that scale, passed straight
-    # through (see to_extraction_out()).
+    # -- the model's own confidence is already on that scale, passed
+    # straight through (see to_extraction_out()).
     assert 0.0 <= med["confidence"] <= 1.0
     assert med["confidence"] > 0.7  # would NOT be "needs review" on their side
     assert "durationText" in med
@@ -103,7 +104,7 @@ def test_extract_success_maps_contract_correctly(client, monkeypatch):
 
     assert body["metadata"]["notes"] is None
     assert body["metadata"]["prescriberName"] == "Ramesh Kumar"
-    assert body["metadata"]["patientName"] is None  # never invented -- Gemini didn't state one
+    assert body["metadata"]["patientName"] is None  # never invented -- the model didn't state one
     assert body["prescribedDate"] is None
     assert "suggestedSpecialitySlug" not in body or body["suggestedSpecialitySlug"] is None
 
@@ -113,7 +114,7 @@ def test_extract_no_medicines_is_empty_list_not_fabricated(client, monkeypatch):
 
     _stub_download(monkeypatch, prescriptions_module)
     _stub_decode(monkeypatch, prescriptions_module)
-    _stub_gemini(monkeypatch, prescriptions_module, GeminiExtraction(full_text="illegible"))
+    _stub_openrouter(monkeypatch, prescriptions_module, OpenRouterExtraction(full_text="illegible"))
 
     resp = client.post("/api/v1/prescriptions/extract", json=_extract_payload())
     assert resp.status_code == 200
@@ -125,8 +126,8 @@ def test_extract_null_fields_stay_null_not_placeholder_strings(client, monkeypat
 
     _stub_download(monkeypatch, prescriptions_module)
     _stub_decode(monkeypatch, prescriptions_module)
-    _stub_gemini(monkeypatch, prescriptions_module, GeminiExtraction(
-        medications=[_GeminiMedication(name="Amoxicillin", confidence=0.8)],  # nothing else stated
+    _stub_openrouter(monkeypatch, prescriptions_module, OpenRouterExtraction(
+        medications=[_OpenRouterMedication(name="Amoxicillin", confidence=0.8)],  # nothing else stated
         full_text="Tab Amoxicillin as directed",
     ))
 
@@ -174,9 +175,9 @@ def test_extract_provider_unavailable_is_503(client, monkeypatch):
     _stub_decode(monkeypatch, prescriptions_module)
 
     def _fail(images):
-        raise GeminiProviderError("Gemini unreachable after retries")
+        raise OpenRouterProviderError("OpenRouter unreachable after retries")
 
-    monkeypatch.setattr(prescriptions_module, "gemini_extract_prescription", _fail)
+    monkeypatch.setattr(prescriptions_module, "openrouter_extract_prescription", _fail)
 
     resp = client.post("/api/v1/prescriptions/extract", json=_extract_payload())
     assert resp.status_code == 503
@@ -191,7 +192,7 @@ def test_extract_processing_failure_is_502_not_leaked(client, monkeypatch):
     def _boom(images):
         raise RuntimeError("SECRET internal detail: db password=hunter2")
 
-    monkeypatch.setattr(prescriptions_module, "gemini_extract_prescription", _boom)
+    monkeypatch.setattr(prescriptions_module, "openrouter_extract_prescription", _boom)
 
     resp = client.post("/api/v1/prescriptions/extract", json=_extract_payload())
     assert resp.status_code == 502
@@ -210,7 +211,7 @@ def test_extract_requires_api_key_when_configured(client, monkeypatch):
     monkeypatch.setattr(settings, "RX_PROCESSING_API_KEY", "shared-secret-123")
     _stub_download(monkeypatch, prescriptions_module)
     _stub_decode(monkeypatch, prescriptions_module)
-    _stub_gemini(monkeypatch, prescriptions_module, GeminiExtraction(full_text=""))
+    _stub_openrouter(monkeypatch, prescriptions_module, OpenRouterExtraction(full_text=""))
 
     # No key at all.
     resp = client.post("/api/v1/prescriptions/extract", json=_extract_payload())
@@ -236,7 +237,7 @@ def test_extract_no_key_required_when_unconfigured(client, monkeypatch):
     monkeypatch.setattr(settings, "RX_PROCESSING_API_KEY", "")
     _stub_download(monkeypatch, prescriptions_module)
     _stub_decode(monkeypatch, prescriptions_module)
-    _stub_gemini(monkeypatch, prescriptions_module, GeminiExtraction(full_text=""))
+    _stub_openrouter(monkeypatch, prescriptions_module, OpenRouterExtraction(full_text=""))
 
     resp = client.post("/api/v1/prescriptions/extract", json=_extract_payload())
     assert resp.status_code == 200

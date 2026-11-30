@@ -3,10 +3,10 @@ tests/test_api.py
 --------------------
 HTTP-level tests for POST /api/v1/prescriptions/process: request
 validation, status codes, error handling, and the response contract.
-Gemini extraction (app/services/gemini_extraction.py) is monkeypatched for
-determinism, no external cost/credentials, and no live-API flakiness —
-these test the ENDPOINT's contract (auth, validation, error mapping,
-response shape), not Gemini's actual extraction quality.
+OpenRouter extraction (app/services/openrouter_extraction.py) is
+monkeypatched for determinism, no external cost/credentials, and no
+live-API flakiness — these test the ENDPOINT's contract (auth, validation,
+error mapping, response shape), not the model's actual extraction quality.
 """
 
 import io
@@ -15,11 +15,11 @@ import pytest
 from fastapi.testclient import TestClient
 from PIL import Image
 
-from app.services.gemini_extraction import (
-    GeminiExtraction,
-    GeminiProviderError,
-    _GeminiMedication,
-    _GeminiMetadata,
+from app.services.openrouter_extraction import (
+    OpenRouterExtraction,
+    OpenRouterProviderError,
+    _OpenRouterMedication,
+    _OpenRouterMetadata,
 )
 
 
@@ -55,8 +55,8 @@ def client(db):
     app.dependency_overrides.clear()
 
 
-def _stub_gemini(monkeypatch, prescriptions_module, result: GeminiExtraction):
-    monkeypatch.setattr(prescriptions_module, "gemini_extract_prescription", lambda images: result)
+def _stub_openrouter(monkeypatch, prescriptions_module, result: OpenRouterExtraction):
+    monkeypatch.setattr(prescriptions_module, "openrouter_extract_prescription", lambda images: result)
 
 
 def test_health_endpoint(client):
@@ -128,7 +128,7 @@ def test_internal_error_never_leaks_exception_detail_to_caller(client, monkeypat
     def _boom(images):
         raise RuntimeError("SECRET internal detail: db password=hunter2 host=internal-db.local")
 
-    monkeypatch.setattr(prescriptions_module, "gemini_extract_prescription", _boom)
+    monkeypatch.setattr(prescriptions_module, "openrouter_extract_prescription", _boom)
 
     resp = client.post(
         "/api/v1/prescriptions/process",
@@ -144,10 +144,10 @@ def test_internal_error_never_leaks_exception_detail_to_caller(client, monkeypat
 def test_medicine_extracted_end_to_end(client, monkeypatch):
     import app.api.v1.endpoints.prescriptions as prescriptions_module
 
-    result = GeminiExtraction(
-        metadata=_GeminiMetadata(prescriber_name="Ramesh Kumar"),
+    result = OpenRouterExtraction(
+        metadata=_OpenRouterMetadata(prescriber_name="Ramesh Kumar"),
         medications=[
-            _GeminiMedication(
+            _OpenRouterMedication(
                 name="Dolo 650", generic_name="Paracetamol", strength="650mg",
                 frequency="1-0-1 (M-A-N)", duration_text="5 days", duration_days=5,
                 confidence=0.95,
@@ -155,7 +155,7 @@ def test_medicine_extracted_end_to_end(client, monkeypatch):
         ],
         full_text="Tab Dolo 650 1-0-1 x 5 days",
     )
-    _stub_gemini(monkeypatch, prescriptions_module, result)
+    _stub_openrouter(monkeypatch, prescriptions_module, result)
 
     resp = client.post(
         "/api/v1/prescriptions/process",
@@ -168,16 +168,16 @@ def test_medicine_extracted_end_to_end(client, monkeypatch):
     med = body["medicines"][0]
     assert med["name"] == "Dolo 650"
     assert med["match_type"] == "LLM_EXTRACTED"
-    assert med["source"] == "gemini"
+    assert med["source"] == "openrouter"
     assert med["duration"] == "5 days"
-    assert med["confidence"] == 95.0  # Gemini's 0-1 scale converted to this API's 0-100
+    assert med["confidence"] == 95.0  # model's 0-1 scale converted to this API's 0-100
 
 
 def test_medicine_not_found_returns_empty_list_not_error(client, monkeypatch):
     import app.api.v1.endpoints.prescriptions as prescriptions_module
 
-    result = GeminiExtraction(full_text="Completely illegible / no medicines found")
-    _stub_gemini(monkeypatch, prescriptions_module, result)
+    result = OpenRouterExtraction(full_text="Completely illegible / no medicines found")
+    _stub_openrouter(monkeypatch, prescriptions_module, result)
 
     resp = client.post(
         "/api/v1/prescriptions/process",
@@ -192,14 +192,14 @@ def test_medicine_not_found_returns_empty_list_not_error(client, monkeypatch):
 def test_multiple_medicines_all_returned(client, monkeypatch):
     import app.api.v1.endpoints.prescriptions as prescriptions_module
 
-    result = GeminiExtraction(
+    result = OpenRouterExtraction(
         medications=[
-            _GeminiMedication(name="Paracetamol", frequency="Once Daily", duration_text="5 days", confidence=0.9),
-            _GeminiMedication(name="Amoxicillin", frequency="Twice Daily", duration_text="7 days", confidence=0.85),
+            _OpenRouterMedication(name="Paracetamol", frequency="Once Daily", duration_text="5 days", confidence=0.9),
+            _OpenRouterMedication(name="Amoxicillin", frequency="Twice Daily", duration_text="7 days", confidence=0.85),
         ],
         full_text="Tab Paracetamol 500mg OD 5 days\nTab Amoxicillin 500mg BD 7 days",
     )
-    _stub_gemini(monkeypatch, prescriptions_module, result)
+    _stub_openrouter(monkeypatch, prescriptions_module, result)
 
     resp = client.post(
         "/api/v1/prescriptions/process",
@@ -214,9 +214,9 @@ def test_extraction_provider_unavailable_is_503(client, monkeypatch):
     import app.api.v1.endpoints.prescriptions as prescriptions_module
 
     def _fail(images):
-        raise GeminiProviderError("Gemini unreachable after retries")
+        raise OpenRouterProviderError("OpenRouter unreachable after retries")
 
-    monkeypatch.setattr(prescriptions_module, "gemini_extract_prescription", _fail)
+    monkeypatch.setattr(prescriptions_module, "openrouter_extract_prescription", _fail)
 
     resp = client.post(
         "/api/v1/prescriptions/process",
@@ -232,7 +232,7 @@ def test_unrelated_processing_failure_is_500_not_503(client, monkeypatch):
     def _fail(images):
         raise Exception("some other unexpected error")
 
-    monkeypatch.setattr(prescriptions_module, "gemini_extract_prescription", _fail)
+    monkeypatch.setattr(prescriptions_module, "openrouter_extract_prescription", _fail)
 
     resp = client.post(
         "/api/v1/prescriptions/process",
